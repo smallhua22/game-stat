@@ -461,6 +461,8 @@
       .output textarea { min-height: 360px; }
       .table-wrap { max-height: none; }
     }
+    #importPreview { max-width: min(36rem, calc(100vw - 3rem)); border-radius: 12px; border: 1px solid #b7c8d9; padding: 24px; }
+    #importPreview::backdrop { background: #10203099; }
   </style>
 </head>
 <body>
@@ -576,6 +578,13 @@
         <div class="status" id="status" role="status" aria-live="polite"></div>
       </aside>
     </section>
+    <dialog id="importPreview" aria-labelledby="importTitle" aria-describedby="importSummary importWarning">
+      <h2 id="importTitle">確認匯入 JSON</h2>
+      <p id="importSummary"></p>
+      <p id="importWarning">這會取代此模式的打者與投手資料，包含尚未同步的修改，不是合併。檔案缺少的欄位會清空；另一模式與欄位顯示設定不受影響。請先取消並備份需要保留的資料。</p>
+      <button type="button" id="cancelImport" autofocus>取消，保留原有資料</button>
+      <button type="button" id="confirmImport">取代資料並同步</button>
+    </dialog>
   </main>
 
   <script src="row-identity.js"></script>
@@ -1053,10 +1062,14 @@
 
     async function loadModeData(modeKey, { forceSeed = false } = {}) {
       if (!forceSeed && modeDataCache[modeKey]) return modeDataCache[modeKey];
+      const source = modeDataCache[modeKey], userId = currentUser?.id;
+      if (!userId) return;
 
       // "重設範例" — load the bundled dummy seed and overwrite the cloud row.
       if (forceSeed) {
-        modeDataCache[modeKey] = await loadModeSeed(modeKey);
+        const seeded = await loadModeSeed(modeKey);
+        if (currentUser?.id !== userId || modeDataCache[modeKey] !== source) return;
+        modeDataCache[modeKey] = seeded;
         await saveModeToCloud(modeKey, { overwrite: true });
         return modeDataCache[modeKey];
       }
@@ -1065,9 +1078,11 @@
       const { data, error } = await supabaseClient
         .from("user_tables")
         .select("data, updated_at")
-        .eq("user_id", currentUser.id)
+        .eq("user_id", userId)
         .eq("table_id", modeKey)
         .maybeSingle();
+      // An import or another load may have replaced this request's editor data.
+      if (currentUser?.id !== userId || modeDataCache[modeKey] !== source) return;
       if (error) throw error;
 
       if (data) {
@@ -1101,9 +1116,25 @@
 
     // Optimistic-lock write (D12): a save based on a stale updated_at is rejected
     // so a second device can't silently clobber the first.
-    async function saveModeToCloud(modeKey, { overwrite = false } = {}) {
+    async function saveModeToCloud(modeKey, options = {}) {
+      const userId = currentUser?.id;
+      if (!userId) return;
+      const source = modeDataCache[modeKey];
+      if (!source) return;
+      const snapshot = JSON.parse(JSON.stringify(source));
+      const queue = saveModeToCloud.queue ||= new Map();
+      const key = `${userId}:${modeKey}`;
+      const next = (queue.get(key) || Promise.resolve()).catch(() => {}).then(() => {
+        if (currentUser?.id === userId && modeDataCache[modeKey] === source) return writeModeToCloud(modeKey, { ...options, source, snapshot });
+      });
+      queue.set(key, next);
+      try { return await next; } finally { if (queue.get(key) === next) queue.delete(key); }
+    }
+
+    async function writeModeToCloud(modeKey, { overwrite = false, source, snapshot } = {}) {
       if (!supabaseClient || !currentUser) return;
-      const modeData = modeDataCache[modeKey];
+      const userId = currentUser.id;
+      const modeData = snapshot;
       if (!modeData) return;
       const blob = {
         schemaVersion: SCHEMA_VERSION,
@@ -1126,6 +1157,7 @@
             .select("updated_at")
             .maybeSingle();
           if (error) throw error;
+          if (currentUser?.id !== userId) return;
           modeUpdatedAt[modeKey] = data?.updated_at ?? null;
         } else {
           const { data, error } = await supabaseClient
@@ -1137,21 +1169,27 @@
             .select("updated_at")
             .maybeSingle();
           if (error) throw error;
+          if (currentUser?.id !== userId) return;
           if (!data) {
+            // A confirmed import has replaced the editor while this older save waited.
+            if (modeDataCache[modeKey] !== source) return;
             await onStaleConflict(modeKey);
             return;
           }
           modeUpdatedAt[modeKey] = data.updated_at;
         }
+        if (modeDataCache[modeKey] !== source) return true;
         setStatus("已同步至雲端");
         return true;
       } catch (error) {
         console.warn(error);
-        setStatus("雲端儲存失敗，請檢查連線");
+        if (currentUser?.id === userId && modeDataCache[modeKey] === source)
+          setStatus("雲端儲存失敗，請檢查連線");
       }
     }
 
     async function onStaleConflict(modeKey) {
+      const userId = currentUser?.id;
       const reload = window.confirm(
         "這份資料已在其他裝置更新。要重新載入雲端版本嗎？（此處尚未儲存的修改將會遺失。可先取消並匯出備份。）"
       );
@@ -1161,7 +1199,8 @@
       }
       delete modeDataCache[modeKey];
       modeUpdatedAt[modeKey] = null;
-      await loadModeData(modeKey);
+      const loaded = await loadModeData(modeKey);
+      if (!loaded || currentUser?.id !== userId || modeDataCache[modeKey] !== loaded) return;
       if (state.activeMode === modeKey) {
         state.activeSheet = getActiveModeData().activeSheet;
         render();
@@ -1486,25 +1525,57 @@
 
     function importJsonFile(file) {
       if (!file) return;
+      const generation = importJsonFile.generation = (importJsonFile.generation || 0) + 1;
+      const sourceMode = state.activeMode, userId = currentUser?.id;
       const reader = new FileReader();
       reader.addEventListener("load", () => {
+        if (generation !== importJsonFile.generation) return;
         try {
+          if (!userId || userId !== currentUser?.id || sourceMode !== state.activeMode)
+            throw new Error("帳號或模式已變更，請重新選擇檔案。原有資料未變更。");
           const parsed = JSON.parse(String(reader.result));
-          const modeKey = modes[parsed.mode] ? parsed.mode : state.activeMode;
-          modeDataCache[modeKey] = normalizeModeData(modeKey, parsed);
-          state.activeMode = modeKey;
-          state.activeSheet = modeDataCache[modeKey].activeSheet;
-          render();
-          saveModeToCloud(modeKey, { overwrite: true });
-          setStatus(`已匯入 ${modes[modeKey].label} JSON`);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+              (parsed.mode !== undefined && (typeof parsed.mode !== "string" || !Object.hasOwn(modes, parsed.mode))) ||
+              !["hitters", "pitchers"].every((sheet) => Array.isArray(parsed.sheets?.[sheet]) &&
+                parsed.sheets[sheet].every((row) => row && typeof row === "object" && !Array.isArray(row))))
+            throw new Error("檔案須包含有效模式與打者、投手陣列。原有資料未變更。");
+          const modeKey = parsed.mode ?? sourceMode;
+          const data = normalizeModeData(modeKey, parsed);
+          importJsonFile.pending = { modeKey, data, userId, sourceMode };
+          document.querySelector("#importSummary").textContent =
+            `${file.name} → ${modes[modeKey].label}：${data.sheets.hitters.length} 位打者、${data.sheets.pitchers.length} 位投手。`;
+          document.querySelector("#importPreview").showModal();
         } catch (error) {
           console.warn(error);
-          setStatus(error instanceof SyntaxError ? "JSON 格式不正確" : error.message);
+          setStatus(error instanceof SyntaxError ? "JSON 格式不正確，原有資料未變更。" : error.message);
         } finally {
           jsonFileEl.value = "";
         }
       });
+      reader.onerror = () => {
+        if (generation !== importJsonFile.generation) return;
+        jsonFileEl.value = "";
+        setStatus("無法讀取檔案，請重試。原有資料未變更。");
+      };
       reader.readAsText(file);
+    }
+
+    function finishImport(confirmed) {
+      const pending = importJsonFile.pending;
+      delete importJsonFile.pending;
+      document.querySelector("#importPreview").close();
+      if (!pending) return;
+      if (!confirmed) { setStatus("已取消匯入，原有資料未變更。"); return; }
+      if (pending.userId !== currentUser?.id || pending.sourceMode !== state.activeMode) {
+        setStatus("帳號或模式已變更，請重新選擇檔案。原有資料未變更。"); return;
+      }
+      modeDataCache[pending.modeKey] = pending.data;
+      state.activeMode = pending.modeKey;
+      state.activeSheet = pending.data.activeSheet;
+      render();
+      window.clearTimeout(cloudSaveTimer);
+      setStatus(`已在畫面載入 ${modes[pending.modeKey].label} JSON，正在同步至雲端。`);
+      saveModeToCloud(pending.modeKey, { overwrite: true });
     }
 
     function updateComputedCells(tr, player) {
@@ -1550,6 +1621,9 @@
     document.querySelector("#downloadJson").addEventListener("click", downloadOutput);
     document.querySelector("#importJson").addEventListener("click", () => jsonFileEl.click());
     jsonFileEl.addEventListener("change", () => importJsonFile(jsonFileEl.files?.[0]));
+    document.querySelector("#cancelImport").addEventListener("click", () => finishImport(false));
+    document.querySelector("#confirmImport").addEventListener("click", () => finishImport(true));
+    document.querySelector("#importPreview").addEventListener("cancel", () => finishImport(false));
     document.querySelector("#resetSample").addEventListener("click", async () => {
       try {
         await loadModeData(state.activeMode, { forceSeed: true });
