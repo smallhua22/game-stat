@@ -1079,7 +1079,9 @@
           }
           modeUpdatedAt[modeKey] = data.updated_at;
         }
-        if (modeDataCache[modeKey] === source) setStatus("已同步至雲端");
+        if (modeDataCache[modeKey] !== source) return true;
+        setStatus("已同步至雲端");
+        return true;
       } catch (error) {
         console.warn(error);
         if (currentUser?.id === userId && modeDataCache[modeKey] === source)

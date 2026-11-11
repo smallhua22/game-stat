@@ -190,9 +190,28 @@ for (const failed of [false, true]) test(`superseded save ${failed ? 'failure' :
   h.confirm();
   const pendingStatus = h.statuses.at(-1);
   h.operations[0].resolve(failed ? { error: new Error('old request failed') } : { data: { updated_at: 'old version' } });
-  await old; await h.tick();
+  assert.equal(await old, failed ? undefined : true); await h.tick();
   assert.equal(h.statuses.at(-1), pendingStatus);
   assert.equal(h.operations[1].kind, 'upsert');
   h.operations[1].resolve({ data: { updated_at: 'import version' } }); await h.tick();
   assert.equal(h.statuses.at(-1), '已同步至雲端');
+});
+
+for (const overwrite of [false, true]) test(`successful ${overwrite ? 'upsert' : 'update'} returns true to its caller`, async () => {
+  const h = delayedSaveHarness();
+  const save = h.ctx.saveModeToCloud('pawapuro', { overwrite }); await h.tick();
+  assert.equal(h.operations[0].kind, overwrite ? 'upsert' : 'update');
+  h.operations[0].resolve({ data: { updated_at: 'saved version' } });
+  assert.equal(await save, true);
+  assert.equal(h.ctx.modeUpdatedAt.pawapuro, 'saved version');
+  assert.equal(h.statuses.at(-1), '已同步至雲端');
+});
+
+test('a failed current save never reports success to its caller', async () => {
+  const h = delayedSaveHarness();
+  const save = h.ctx.saveModeToCloud('pawapuro'); await h.tick();
+  h.operations[0].resolve({ error: new Error('current request failed') });
+  assert.equal(await save, undefined);
+  assert.equal(h.ctx.modeUpdatedAt.pawapuro, 'before');
+  assert.equal(h.statuses.at(-1), '雲端儲存失敗，請檢查連線');
 });
