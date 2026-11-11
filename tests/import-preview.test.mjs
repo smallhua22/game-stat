@@ -139,3 +139,60 @@ test('choosing cloud reload invalidates older queued autosaves', async () => {
   assert.equal(writes, 1);
   assert.equal(ctx.modeDataCache.pawapuro.sheets.hitters[0].name, 'cloud B');
 });
+
+function delayedSaveHarness() {
+  const operations = [], statuses = [];
+  const original = { activeSheet: 'hitters', sheets: { hitters: [{ name: 'old' }], pitchers: [] } };
+  const ctx = vm.createContext({ currentUser: { id: 'owner' }, state: { activeMode: 'pawapuro', activeSheet: 'hitters' },
+    modeUpdatedAt: { pawapuro: 'before' }, SCHEMA_VERSION: 2, modeDataCache: { pawapuro: original },
+    normalizeModeData: (_, value) => value, emptyModeData() { throw new Error('Unexpected empty mode'); },
+    setStatus(text) { statuses.push(text); }, console: { warn() {} },
+    render() {}, window: { confirm: () => true, clearTimeout() {} },
+    modes: { pawapuro: { label: 'Pawapuro' } }, document: { querySelector: () => ({ close() {} }) },
+    supabaseClient: { from() {
+      let kind = 'select', payload;
+      const query = { update(value) { kind = 'update'; payload = value; return query; },
+        upsert(value) { kind = 'upsert'; payload = value; return query; }, eq() { return query; }, select() { return query; },
+        maybeSingle() { return new Promise(resolve => operations.push({ kind, payload, resolve })); } };
+      return query;
+    } } });
+  vm.runInContext(html.slice(html.indexOf('    async function loadModeData('), html.indexOf('    function buildStorageExport(')), ctx);
+  vm.runInContext(code, ctx);
+  const imported = { activeSheet: 'hitters', sheets: { hitters: [{ name: 'confirmed import' }], pitchers: [] } };
+  function confirm() {
+    ctx.importJsonFile.pending = { modeKey: 'pawapuro', data: imported, userId: 'owner', sourceMode: 'pawapuro' };
+    ctx.finishImport(true);
+  }
+  const tick = () => new Promise(setImmediate);
+  return { ctx, operations, statuses, imported, confirm, tick };
+}
+
+test('a cloud reload already in flight cannot erase a subsequently confirmed import', async () => {
+  const h = delayedSaveHarness();
+  const old = h.ctx.saveModeToCloud('pawapuro'); await h.tick();
+  h.operations[0].resolve({ data: null }); await h.tick();
+  assert.equal(h.operations[1].kind, 'select');
+  h.confirm();
+  h.operations[1].resolve({ data: { data: { activeSheet: 'hitters', sheets: {
+    hitters: [{ name: 'stale cloud' }], pitchers: [] } }, updated_at: 'stale version' } });
+  await old; await h.tick();
+  assert.equal(h.ctx.modeDataCache.pawapuro, h.imported);
+  assert.equal(h.operations[2]?.kind, 'upsert');
+  assert.equal(h.operations[2].payload.data.sheets.hitters[0].name, 'confirmed import');
+  assert.doesNotMatch(h.statuses.at(-1), /已重新載入/);
+  h.operations[2].resolve({ data: { updated_at: 'import version' } }); await h.tick();
+  assert.equal(h.ctx.modeUpdatedAt.pawapuro, 'import version');
+});
+
+for (const failed of [false, true]) test(`superseded save ${failed ? 'failure' : 'success'} cannot replace the import's pending status`, async () => {
+  const h = delayedSaveHarness();
+  const old = h.ctx.saveModeToCloud('pawapuro'); await h.tick();
+  h.confirm();
+  const pendingStatus = h.statuses.at(-1);
+  h.operations[0].resolve(failed ? { error: new Error('old request failed') } : { data: { updated_at: 'old version' } });
+  await old; await h.tick();
+  assert.equal(h.statuses.at(-1), pendingStatus);
+  assert.equal(h.operations[1].kind, 'upsert');
+  h.operations[1].resolve({ data: { updated_at: 'import version' } }); await h.tick();
+  assert.equal(h.statuses.at(-1), '已同步至雲端');
+});
